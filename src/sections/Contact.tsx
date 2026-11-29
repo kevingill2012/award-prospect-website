@@ -15,7 +15,8 @@ export default function Contact() {
   const { Canvas } = useQRCode();
   const ref = useRef(null);
   const inView = useInView(ref, { once: true, margin: "-80px" });
-  const [form, setForm] = useState({ name: "", email: "", message: "" });
+  // hpTrap：蜜罐隐藏字段，真人看不到也填不到；机器人自动填表时会填上，B2B 后端看到 hp_trap 非空就假装成功、不入库
+  const [form, setForm] = useState({ name: "", email: "", message: "", hpTrap: "" });
   const [submitting, setSubmitting] = useState(false);
   const [sent, setSent] = useState(false);
   const [showPopup, setShowPopup] = useState(false);
@@ -62,6 +63,8 @@ export default function Contact() {
           message: form.message,
           country,
           language: lang,
+          // 字段名必须和 B2B 后端一致（B2B b2b/api.py _website_inquiry：hp_trap 去空白后非空即判为机器人）
+          hp_trap: form.hpTrap,
         }),
       });
     } catch {
@@ -72,7 +75,7 @@ export default function Contact() {
     setSubmitting(false);
     setSent(true);
     setShowPopup(true);
-    setForm({ name: "", email: "", message: "" });
+    setForm({ name: "", email: "", message: "", hpTrap: "" });
   };
 
   const POPUP_TEXT = {
@@ -184,6 +187,12 @@ export default function Contact() {
                         : "bg-white/25"
                   }`}
                 />
+              </div>
+              {/* 蜜罐：移到屏幕外（不用 display:none，部分机器人会跳过隐藏字段），读屏软件看不到，不进 Tab 顺序，不自动填充 */}
+              <div aria-hidden="true" style={{ position: "absolute", left: "-10000px", top: "auto", width: "1px", height: "1px", overflow: "hidden" }}>
+                <label htmlFor="hp_trap">Leave this field empty</label>
+                <input id="hp_trap" name="hp_trap" type="text" tabIndex={-1} autoComplete="off" value={form.hpTrap}
+                  onChange={(e) => setForm({ ...form, hpTrap: e.target.value })} />
               </div>
               <div className="flex flex-1 flex-col space-y-5">
                 <div>

@@ -1,0 +1,14 @@
+{
+  "project": "award-website-repo",
+  "image": "award-website",
+  "service": "award-website",
+  "tagVar": "APP_TAG",
+  "buildArgs": {},
+  "migrate": null,
+  "backup": null,
+  "health": { "url": "http://127.0.0.1:8080/", "expect": "Award Prospect — Global Sourcing", "timeoutSec": 60 },
+  "requiredCi": [],
+  "money": false,
+  "invariants": null,
+  "probe": { "url": "https://awardprospect.com", "protected": [] }
+}
