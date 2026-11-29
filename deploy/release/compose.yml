@@ -1,0 +1,26 @@
+# award 官网发布样板（release-gate）：服务器上放到 /opt/award-website-repo/compose.yml，.env（600）里写 APP_TAG=<短提交号>。
+# 和现在线上的 docker-compose.yml 保持同一个 compose 项目名、服务名、container_name、端口绑定和日志配置，
+# 只是不再在服务器上 build，改成按版本号跑开单123 构建、扫描过的镜像。
+# 加固参数在开单123 上用这次的镜像实测过能起、首页 200（见 docs/上线记录.md"发布信息"）。
+name: award-website-repo
+
+services:
+  award-website:
+    image: award-website:${APP_TAG:?缺 APP_TAG}
+    container_name: award-website
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:80"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # 只加回 nginx 起得来的最少三项（2026-11-29 开单123 用这次的镜像逐项实测）：
+    # 缺 CHOWN 报 chown("/var/cache/nginx/client_temp") failed 直接退出；缺 SETUID / SETGID 工作进程切不到 nginx 用户，首页没有响应。
+    # NET_BIND_SERVICE 不用加：Docker 默认允许容器里绑 1024 以下端口，去掉它照样 200。
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+    mem_limit: 128m
+    # 日志：线上 docker-compose.yml 没写 logging（用 docker 默认），这里保持一致，没改
