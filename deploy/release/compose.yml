@@ -10,17 +10,12 @@ services:
     container_name: award-website
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8080:80"
+      - "127.0.0.1:8080:8080"
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    # 只加回 nginx 起得来的最少三项（2026-11-29 开单123 用这次的镜像逐项实测）：
-    # 缺 CHOWN 报 chown("/var/cache/nginx/client_temp") failed 直接退出；缺 SETUID / SETGID 工作进程切不到 nginx 用户，首页没有响应。
-    # NET_BIND_SERVICE 不用加：Docker 默认允许容器里绑 1024 以下端口，去掉它照样 200。
-    cap_add:
-      - CHOWN
-      - SETUID
-      - SETGID
+    # 镜像以 nginx 用户（非 root）运行、容器里监听 8080，不需要加回任何权限（2026-11-30 起；之前 root 运行要加回 CHOWN/SETUID/SETGID）。
+    # 注意：这份 compose 只适用于 2026-11-30 之后的非 root 镜像；退回更早的镜像要先换回旧 compose（端口 :80、cap_add 三项），见 docs/上线记录.md。
     mem_limit: 128m
     # 日志：线上 docker-compose.yml 没写 logging（用 docker 默认），这里保持一致，没改
