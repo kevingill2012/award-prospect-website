@@ -16,5 +16,7 @@ overrides:
   'browserslist@<4.28.7': '^4.28.7'
   # 2026-11-29 Dependabot：minimatch（只在 lint 的 typescript-estree 里）、baseline-browser-mapping、fflate（0.6 线）
   'minimatch@>=7.0.0 <11.0.1': '^11.0.1'
+  # 2026-12-02 cross-spawn <7.1.0 在 Windows 上调用批处理文件可命令注入（CVE-2026-137199，严重），钉到 7.x 最新
+  'cross-spawn@>=7.0.0 <7.1.2': '^7.1.2'
   'baseline-browser-mapping@<2.11.0': '^2.11.39'
   'fflate@>=0.6.0 <0.6.11': '^0.6.11'
