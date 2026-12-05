@@ -1,0 +1,128 @@
+# 轻量 CI（Node 项目）。来源：kit ops/ci-template/ci-node.yml，模板版本 1（照抄，只改下面 env 里"每个仓库按需改"那几项）。
+# 只跑装依赖、类型检查、lint、单元测试、构建：不起数据库、不跑端到端，目标 5～10 分钟。
+# 仓库里有哪个脚本就跑哪个（package.json 的 typecheck / lint / test / build；没有 typecheck 但有 tsconfig.json 就跑 tsc --noEmit），
+# 没有的记一条提示跳过；暂时跑不过的步骤写进 SKIP_STEPS，修好再删。
+# 跑在哪：仓库变量 RUNS_ON（如 personal-ci），没设就用 GitHub 托管机。
+# 只改仓库根 docs/ 或根目录 .md 的推送和 PR 不跑（和 flow.py 认的"只改文档"一致）。
+name: CI
+
+on:
+  push:
+    branches: ['**']
+    paths-ignore: ['docs/**', '*.md']
+  pull_request:
+    paths-ignore: ['docs/**', '*.md']
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # —— 每个仓库按需改 ——
+  APP_DIR: .            # package.json 所在目录（相对仓库根）
+  NODE_VERSION: '24'
+  PNPM_VERSION: 11.2.2  # package.json 的 packageManager 写了 pnpm 版本时以它为准
+  SKIP_STEPS: ''        # 暂时不跑的步骤，空格分隔：typecheck lint test build
+  TEST_SCRIPT: test     # 单元测试跑 package.json 里哪个脚本（test 里混了要连数据库的测试时，另写一个 test:unit 填这里）
+  NPM_REGISTRY: ''      # 下载慢时改成 https://registry.npmmirror.com
+  # —— 以下不用改 ——
+  NEXT_TELEMETRY_DISABLED: '1'
+
+jobs:
+  check:
+    name: 轻量检查（类型、lint、单元测试、构建）
+    runs-on: ${{ vars.RUNS_ON || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false   # 不把 GITHUB_TOKEN 留在 .git/config 里，依赖的安装脚本读不到
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 写检查脚本
+        run: |
+          cat > "$RUNNER_TEMP/kit-ci.sh" <<'KIT_CI'
+          #!/usr/bin/env bash
+          # 用法：kit-ci.sh setup | install | typecheck | lint | test | build（在 APP_DIR 里跑）
+          set -euo pipefail
+          step="${1:?缺步骤名}"
+          skipped() { case " ${SKIP_STEPS:-} " in *" $1 "*) return 0 ;; esac; return 1; }
+          note() { echo "::notice::$*"; }
+          pm() {
+            if [ -f pnpm-lock.yaml ]; then echo pnpm
+            elif [ -f package-lock.json ]; then echo npm
+            else echo none; fi
+          }
+          ran() { : > "${RUNNER_TEMP:-/tmp}/kit-ci-ran"; }
+          reg_args() { if [ -n "${NPM_REGISTRY:-}" ]; then echo "--registry=$NPM_REGISTRY"; fi; }
+          has_script() { node -e 'const s=require("./package.json").scripts||{};process.exit(s[process.argv[1]]?0:1)' "$1"; }
+          run_script() {   # 步骤名 [脚本名]
+            local s="${2:-$1}"
+            if skipped "$1"; then note "$1：写在 SKIP_STEPS 里，这次不跑"; return 0; fi
+            if has_script "$s"; then ran; "$(pm)" run "$s"; else note "$1：package.json 里没有 $s 脚本，跳过"; fi
+          }
+          case "$step" in
+            setup)
+              case "$(pm)" in
+                pnpm)
+                  v=$(node -p '((require("./package.json").packageManager||"").match(/^pnpm@([0-9][^+]*)/)||[])[1]||""')
+                  npm install -g "pnpm@${v:-$PNPM_VERSION}" $(reg_args) ;;
+                npm) ;;
+                *) echo "::error::没有 pnpm-lock.yaml 或 package-lock.json：先在仓库里提交锁文件"; exit 1 ;;
+              esac ;;
+            install)
+              if grep -qs 'npm.pkg.github.com' .npmrc; then
+                # kit 私有包（@kevingill2012/*）：令牌来自仓库密钥 KIT_PACKAGES_TOKEN（只读 read:packages），装完就删
+                if [ -z "${KIT_PACKAGES_TOKEN:-}" ]; then echo "::error::.npmrc 用了 GitHub Packages，缺仓库密钥 KIT_PACKAGES_TOKEN"; exit 1; fi
+                auth="${RUNNER_TEMP:-/tmp}/kit.npmrc"
+                trap 'rm -f "$auth"' EXIT
+                (umask 077; printf '//npm.pkg.github.com/:_authToken=%s\n' "$KIT_PACKAGES_TOKEN" > "$auth")
+                export PNPM_CONFIG_NPMRC_AUTH_FILE="$auth" NPM_CONFIG_USERCONFIG="$auth"
+              fi
+              if [ "$(pm)" = pnpm ]; then pnpm install --frozen-lockfile $(reg_args); else npm ci $(reg_args); fi ;;
+            typecheck)
+              if skipped typecheck; then note "typecheck：写在 SKIP_STEPS 里，这次不跑"
+              elif has_script typecheck; then ran; "$(pm)" run typecheck
+              elif [ -f tsconfig.json ] && [ "$(pm)" = pnpm ]; then ran; pnpm exec tsc --noEmit
+              elif [ -f tsconfig.json ]; then ran; npm exec --no -- tsc --noEmit   # --no：本地没装 typescript 就报错，不去下载同名包；-- 后的参数才给 tsc
+              else note "typecheck：没有 typecheck 脚本也没有 tsconfig.json，跳过"; fi ;;
+            lint | build) run_script "$step" ;;
+            test)
+              ts="${TEST_SCRIPT:-test}"
+              if [ "$ts" != test ] && ! skipped test && ! has_script "$ts"; then
+                echo "::error::TEST_SCRIPT 写的是 $ts，package.json 里没有这个脚本：单元测试会悄悄不跑"; exit 1
+              fi
+              run_script test "$ts" ;;
+            summary)
+              if [ ! -e "${RUNNER_TEMP:-/tmp}/kit-ci-ran" ]; then echo "::warning::类型检查、lint、单元测试、构建一项都没跑：这次 CI 只装了依赖"; fi ;;
+            *) echo "::error::不认识的步骤：$step"; exit 2 ;;
+          esac
+          KIT_CI
+      - name: 装包管理器
+        working-directory: ${{ env.APP_DIR }}
+        run: bash "$RUNNER_TEMP/kit-ci.sh" setup
+      - name: 装依赖
+        working-directory: ${{ env.APP_DIR }}
+        env:
+          KIT_PACKAGES_TOKEN: ${{ secrets.KIT_PACKAGES_TOKEN }}
+        run: bash "$RUNNER_TEMP/kit-ci.sh" install
+      - name: 类型检查
+        working-directory: ${{ env.APP_DIR }}
+        run: bash "$RUNNER_TEMP/kit-ci.sh" typecheck
+      - name: 静态检查（lint）
+        working-directory: ${{ env.APP_DIR }}
+        run: bash "$RUNNER_TEMP/kit-ci.sh" lint
+      - name: 单元测试
+        working-directory: ${{ env.APP_DIR }}
+        run: bash "$RUNNER_TEMP/kit-ci.sh" test
+      - name: 构建
+        working-directory: ${{ env.APP_DIR }}
+        run: bash "$RUNNER_TEMP/kit-ci.sh" build
+      - name: 汇总
+        working-directory: ${{ env.APP_DIR }}
+        run: bash "$RUNNER_TEMP/kit-ci.sh" summary
