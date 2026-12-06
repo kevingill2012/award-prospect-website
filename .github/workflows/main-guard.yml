@@ -72,6 +72,7 @@ jobs:
           # 合并提交相对父提交只"修改"了 package.json（至少一个）和根目录 pnpm-lock.yaml（不许新增、删除、改名）；
           # 每个 package.json 只把 @kevingill2012/* 依赖升了修复版（前缀和主、次版本不变，修订号变大；认证、权限、金额类组件
           # 也一样，用户 2026-12-06 定），别的一字不差；
+          # 锁文件里只许 kit 的版本号、kit 包的 integrity 和下载地址变，别的一字不差（新增、删除公开包也不放行；bl-finance v1.20 上线审核提出）；
           # PR 头提交上至少一个 GitHub Actions 检查成功，所有检查都是 success / skipped / neutral
           kit_patch() {
             local info ref head hrepo lab files st f prev parent t1 t2 cnt nbad nok total pkgs=0 tmp
@@ -91,7 +92,97 @@ jobs:
             while IFS=$'\t' read -r st f prev; do
               [ "$st" = "modified" ] && [ -z "$prev" ] || { rm -rf "$tmp"; return 1; }
               case "$f" in
-                pnpm-lock.yaml) ;;
+                pnpm-lock.yaml)
+                  # 锁文件核对（和 flow.py 用的 kit_lock.py 逐字相同）：只把 kit 版本号、kit 包的 integrity 和下载地址换成占位符，
+                  # 换完新旧必须一字不差，kit 版本只许同一主次版本往上升；别的任何差异都不放行
+                  ghr api "repos/$REPO/contents/$f?ref=$parent" -H "Accept: application/vnd.github.raw" > "$tmp/lock-old" || { rm -rf "$tmp"; return 1; }
+                  ghr api "repos/$REPO/contents/$f?ref=$2" -H "Accept: application/vnd.github.raw" > "$tmp/lock-new" || { rm -rf "$tmp"; return 1; }
+                  python3 - "$tmp/lock-old" "$tmp/lock-new" <<'LOCK' || { rm -rf "$tmp"; return 1; }
+          import sys
+          # ---- kit_lock 开始 ----
+          import re
+
+          SEMVER = r"[0-9]+\.[0-9]+\.[0-9]+"
+          NAME = r"[a-z0-9][a-z0-9._-]*"
+          TOKEN = re.compile(r"@kevingill2012/(" + NAME + r")@(" + SEMVER + r")(?![0-9A-Za-z.+-])", re.A)
+          RESOLUTION = re.compile(r"    resolution: \{integrity: (sha512-[A-Za-z0-9+/]+={0,2}), tarball: https://npm\.pkg\.github\.com/download/"
+                                  r"@kevingill2012/(" + NAME + r")/(" + SEMVER + r")/([0-9a-f]+)\}", re.A)
+          PKG_KEY = re.compile(r"  '@kevingill2012/(" + NAME + r")@(" + SEMVER + r")':", re.A)
+          DEP = re.compile(r"(      '@kevingill2012/(" + NAME + r")': )(" + SEMVER + r")((?:\([^\s]*\))?)", re.A)
+          IMP_NAME = re.compile(r"      '@kevingill2012/(" + NAME + r")':", re.A)
+          SPEC = re.compile(r"(        specifier: [~^]?)(" + SEMVER + r")", re.A)
+          VER = re.compile(r"(        version: )(" + SEMVER + r")((?:\([^\s]*\))?)", re.A)
+
+
+          def _sub(text, toks):
+              """把 @kevingill2012/x@1.2.3 换成 @kevingill2012/x@V，(包名, 版本, "") 按出现顺序记进 toks。"""
+              def rep(m):
+                  toks.append((m.group(1), m.group(2), ""))
+                  return "@kevingill2012/%s@V" % m.group(1)
+              return TOKEN.sub(rep, text)
+
+
+          def _shape(text):
+              """返回（换完占位符的各行, [(kit 包名, 版本, 下载凭据)]）；格式不对返回 None。下载凭据只有 resolution 行有（integrity 和哈希）。"""
+              lines = text.split("\n")
+              if not lines or lines[0] != "lockfileVersion: '9.0'":
+                  return None
+              out, toks, sec, imp, prev = [], [], None, None, ""
+              for line in lines:
+                  last, prev = prev, line
+                  if "\t" in line or "\r" in line:
+                      return None
+                  if line and not line[0].isspace():
+                      sec = line
+                  if imp is not None:             # importers 里 kit 依赖名的下面必须正好是 specifier、version 两行
+                      name, step = imp
+                      m = (SPEC if step == 0 else VER).fullmatch(line)
+                      if not m:
+                          return None
+                      toks.append((name, m.group(2), ""))
+                      out.append(m.group(1) + "V" + (_sub(m.group(3), toks) if step == 1 else ""))
+                      imp = (name, 1) if step == 0 else None
+                      continue
+                  m = IMP_NAME.fullmatch(line) if sec == "importers:" else None
+                  if m:
+                      imp = (m.group(1), 0)
+                      out.append(line)
+                      continue
+                  m = RESOLUTION.fullmatch(line)
+                  if m:
+                      k = PKG_KEY.fullmatch(last)     # 下载地址里的包名、版本必须和紧挨着的条目名一致
+                      if not k or k.groups() != (m.group(2), m.group(3)):
+                          return None
+                      toks.append((m.group(2), m.group(3), m.group(1) + " " + m.group(4)))
+                      out.append("    resolution: {integrity: I, tarball: https://npm.pkg.github.com/download/@kevingill2012/%s/V/H}" % m.group(2))
+                      continue
+                  m = DEP.fullmatch(line)
+                  if m:
+                      toks.append((m.group(2), m.group(3), ""))
+                      out.append(m.group(1) + "V" + _sub(m.group(4), toks))
+                      continue
+                  out.append(_sub(line, toks))
+              if imp is not None:
+                  return None
+              return out, toks
+
+
+          def lock_ok(old, new):
+              a, b = _shape(old), _shape(new)
+              if not a or not b or a[0] != b[0] or len(a[1]) != len(b[1]):
+                  return False
+              for (n1, v1, c1), (n2, v2, c2) in zip(a[1], b[1]):
+                  x, y = [int(p) for p in v1.split(".")], [int(p) for p in v2.split(".")]
+                  if n1 != n2 or x[:2] != y[:2] or y[2] < x[2]:
+                      return False                # 只许同一主、次版本往上升
+                  if v1 == v2 and c1 != c2:
+                      return False                # 版本没变，integrity 和下载地址也不许变
+              return True
+          # ---- kit_lock 结束 ----
+          old, new = (open(p, encoding="utf-8", errors="replace").read() for p in sys.argv[1:3])
+          sys.exit(0 if lock_ok(old, new) else 1)
+          LOCK
+                  ;;
                 package.json|*/package.json)
                   pkgs=$((pkgs + 1))
                   ghr api "repos/$REPO/contents/$f?ref=$parent" -H "Accept: application/vnd.github.raw" > "$tmp/old" || { rm -rf "$tmp"; return 1; }
