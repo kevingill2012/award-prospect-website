@@ -70,9 +70,8 @@ jobs:
           # Renovate 开的 kit patch 升级（$1 = PR 号，$2 = 合并提交）。全部满足才放行，查不到一律不算：
           # PR 来自本仓库的 renovate/ 分支、带 kit-patch 标签；合并提交和 PR 头提交内容一样（CI 测的正是合进来的那份）；
           # 合并提交相对父提交只"修改"了 package.json（至少一个）和根目录 pnpm-lock.yaml（不许新增、删除、改名）；
-          # 每个 package.json 只把 @kevingill2012/* 依赖升了修复版（前缀和主、次版本不变，修订号变大；认证、权限、金额类
-          # auth、crypto、actions、money、fx 除外），别的一字不差；
-          # 锁文件里认证、权限、金额类组件（auth、crypto、actions、money、fx）的版本一个都不许变（防被别的 kit 包间接带着升级）；
+          # 每个 package.json 只把 @kevingill2012/* 依赖升了修复版（前缀和主、次版本不变，修订号变大；认证、权限、金额类组件
+          # 也一样，用户 2026-12-06 定），别的一字不差；
           # PR 头提交上至少一个 GitHub Actions 检查成功，所有检查都是 success / skipped / neutral
           kit_patch() {
             local info ref head hrepo lab files st f prev parent t1 t2 cnt nbad nok total pkgs=0 tmp
@@ -92,21 +91,7 @@ jobs:
             while IFS=$'\t' read -r st f prev; do
               [ "$st" = "modified" ] && [ -z "$prev" ] || { rm -rf "$tmp"; return 1; }
               case "$f" in
-                pnpm-lock.yaml)
-                  # 锁文件里认证、权限、金额类组件的版本一个都不许变：别的 kit 包修复版会把它们间接带着升级（bl-finance 测试中心 12-06 审出）
-                  ghr api "repos/$REPO/contents/$f?ref=$parent" -H "Accept: application/vnd.github.raw" > "$tmp/lock-old" || { rm -rf "$tmp"; return 1; }
-                  ghr api "repos/$REPO/contents/$f?ref=$2" -H "Accept: application/vnd.github.raw" > "$tmp/lock-new" || { rm -rf "$tmp"; return 1; }
-                  python3 - "$tmp/lock-old" "$tmp/lock-new" <<'LOCK' || { rm -rf "$tmp"; return 1; }
-          import re, sys
-          # 和 flow.py 的 kit_lock_sensitive_same 同一套：只认 pnpm 锁文件 v6 / v9；敏感包名后面 @ 起到引号、括号、空白为止都算版本，冒号后面跟空白或行尾才算结束
-          # （semver、tarball、file: 都收进来），新旧集合必须一样
-          rx = re.compile(r"@kevingill2012/(?:auth|crypto|actions|money|fx)@(?:[^'\"():\s]|:(?!\s|$))+", re.M)
-          old, new = (open(p, encoding="utf-8", errors="replace").read() for p in sys.argv[1:3])
-          ver = re.compile(r"^lockfileVersion:\s*['\"]?(6|9)\.", re.M)
-          if not (ver.search(old) and ver.search(new)) or set(rx.findall(old)) != set(rx.findall(new)):
-              sys.exit(1)
-          LOCK
-                  ;;
+                pnpm-lock.yaml) ;;
                 package.json|*/package.json)
                   pkgs=$((pkgs + 1))
                   ghr api "repos/$REPO/contents/$f?ref=$parent" -H "Accept: application/vnd.github.raw" > "$tmp/old" || { rm -rf "$tmp"; return 1; }
@@ -120,8 +105,6 @@ jobs:
               no()
           keys = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
           rx = re.compile(r"([~^=]?)(\d+)\.(\d+)\.(\d+)")
-          # 认证、权限、金额类组件的修复版不走自动合并（kit README"这三类 patch 也等批准"；和 flow.py 的 KIT_SENSITIVE 一致）
-          sensitive = {"@kevingill2012/" + x for x in ("auth", "crypto", "actions", "money", "fx")}
           if not (isinstance(a, dict) and isinstance(b, dict) and set(a) == set(b)):
               no()
           bumped = 0
@@ -137,7 +120,7 @@ jobs:
                   if da[n] == db[n]:
                       continue
                   mo, mn = rx.fullmatch(str(da[n])), rx.fullmatch(str(db[n]))
-                  if not (n.startswith("@kevingill2012/") and n not in sensitive and mo and mn and mo.group(1) == mn.group(1)
+                  if not (n.startswith("@kevingill2012/") and mo and mn and mo.group(1) == mn.group(1)
                           and mo.group(2, 3) == mn.group(2, 3) and int(mn.group(4)) > int(mo.group(4))):
                       no()
                   bumped += 1
