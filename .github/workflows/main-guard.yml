@@ -18,15 +18,26 @@ on:
   schedule:
     - cron: "17 1 * * *"
   workflow_dispatch:
+  # Renovate 的 kit patch 升级 PR 合并前预检（2026-12-06）：kit 的"修复版"可能把依赖的 kit 包升到功能版（changesets 的
+  # updateInternalDependencies），锁文件里新增条目，合并后核对必然失败、main 变红。预检用同一套内容核对，结果写成提交状态
+  # "kit patch 预检"，不过就是 failure，Renovate 读到不自动合并，留给人审（flow.py 不看这个状态，人审后照常合）
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 permissions:
   contents: read
   pull-requests: read
   checks: read      # kit patch 例外要看 PR 头提交上的检查是否全过
+  statuses: write   # 预检把结果写成 PR 头提交上的提交状态
 
 jobs:
   guard:
     name: 只经 flow.py 合并进 main
+    # PR 只预检本仓库 Renovate 开的、带 kit-patch 标签的（标签被摘掉的也要重查，写成 failure），别的 PR、fork 来的跳过
+    if: >-
+      github.event_name != 'pull_request' || (startsWith(github.head_ref, 'renovate/')
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && (contains(github.event.pull_request.labels.*.name, 'kit-patch') || (github.event.action == 'unlabeled' && github.event.label.name == 'kit-patch')))
     # 默认 GitHub 托管机；云端免费额度用完时（2026-11 出过）可设仓库变量 GUARD_RUNS_ON 切到自建运行器（要有 gh、python3、base64、mktemp），
     # 不然这里 failure / startup_failure 会被当成 main 红了、挡住之后所有合并
     runs-on: ${{ vars.GUARD_RUNS_ON || 'ubuntu-latest' }}
@@ -38,6 +49,9 @@ jobs:
           REPO: ${{ github.repository }}
           BRANCH: main
           EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.sha }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.event.after }}
           FORCED: ${{ github.event.forced }}
@@ -73,9 +87,8 @@ jobs:
           # 每个 package.json 只把 @kevingill2012/* 依赖升了修复版（前缀和主、次版本不变，修订号变大；认证、权限、金额类组件
           # 也一样，用户 2026-12-06 定），别的一字不差；
           # 锁文件里只许 kit 的版本号、kit 包的 integrity 和下载地址变，别的一字不差（新增、删除公开包也不放行；bl-finance v1.20 上线审核提出）；
-          # PR 头提交上至少一个 GitHub Actions 检查成功，所有检查都是 success / skipped / neutral
-          kit_patch() {
-            local info ref head hrepo lab files st f prev parent t1 t2 cnt nbad nok total pkgs=0 tmp
+          kit_patch_content() {
+            local info ref head hrepo lab files st f prev parent t1 t2 pkgs=0 tmp
             info=$(ghr api "repos/$REPO/pulls/$1" \
               --jq '[.head.ref, .head.sha, (.head.repo.full_name // ""), (any(.labels[].name; . == "kit-patch") | tostring)] | @tsv') || return 1
             IFS=$'\t' read -r ref head hrepo lab <<< "$info"
@@ -223,12 +236,35 @@ jobs:
               esac
             done <<< "$files"
             rm -rf "$tmp"
-            [ "$pkgs" -gt 0 ] || return 1
+            [ "$pkgs" -gt 0 ]
+          }
+          # PR 头提交上至少一个 GitHub Actions 检查成功，所有检查都是 success / skipped / neutral
+          kit_checks_green() {
+            local head cnt nbad nok total
+            head=$(ghr api "repos/$REPO/pulls/$1" --jq '.head.sha') || return 1
+            # 本检测自己在 PR 上的预检任务不算 CI（不然没有 CI 的仓库靠它就"有检查成功"了）
             cnt=$(ghr api "repos/$REPO/commits/$head/check-runs?per_page=100" \
-              --jq '"\([.check_runs[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")] | length) \([.check_runs[] | select(.app.slug == "github-actions" and .conclusion == "success")] | length) \(.total_count // 0)"') || return 1
+              --jq '[.check_runs[] | select(.name != "只经 flow.py 合并进 '"$BRANCH"'")] as $c | "\([$c[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")] | length) \([$c[] | select(.app.slug == "github-actions" and .conclusion == "success")] | length) \(.total_count // 0)"') || return 1
             read -r nbad nok total <<< "$cnt"
             [ "$nbad" = 0 ] && [ "$nok" -gt 0 ] && [ "$total" -le 100 ]   # 超过 100 条只取到第一页，看不全就不放行
           }
+          kit_patch() { kit_patch_content "$1" "$2" && kit_checks_green "$1"; }
+          if [ "$EVENT" = "pull_request" ]; then
+            # 合并前预检：同一套内容核对（不看 CI，这时还在跑；合并后照旧整套核对）。pull_request 事件的 MERGE_SHA 是 GitHub
+            # 试合并出来的提交（第一个父提交是 main 当前的头），落后 main 时内容树对不上会判不过，Renovate 变基后会重查
+            # 试合并提交的第二个父提交必须正是这个 PR 头（refs/pull/N/merge 过期时不把结果写到别的头上）
+            p2=$(ghr api "repos/$REPO/git/commits/$MERGE_SHA" --jq '.parents[1].sha // empty') || p2=""
+            if [ "$p2" = "$PR_HEAD" ] && kit_patch_content "$PR_NUMBER" "$MERGE_SHA"; then
+              state=success; desc="只把 kit 包升了修复版，合并后推送检测会放行"
+            else
+              state=failure; desc="不是纯 kit 修复版（或落后 main）：合并后推送检测会判失败，不自动合并，留给人审"
+              echo "::warning::kit patch 预检没过：$desc"
+            fi
+            ghr api -X POST "repos/$REPO/statuses/$PR_HEAD" -f state="$state" -f context="kit patch 预检" -f description="$desc" >/dev/null \
+              || { echo "::error::写提交状态失败"; exit 1; }
+            echo "kit patch 预检：${state}（PR #${PR_NUMBER}）"
+            exit 0
+          fi
           if [ "$EVENT" = "push" ]; then
             if [ "$FORCED" = "true" ]; then
               echo "::error::$BRANCH 被强制推送（$BEFORE → $AFTER）。开发铁律不许改写 main 的历史"
