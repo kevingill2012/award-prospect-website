@@ -52,6 +52,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           MERGE_SHA: ${{ github.sha }}
+          ALL_GREEN: ci/all-green   # 下游 CI（kit 的 CI 模板）汇总任务写的提交状态，Renovate 靠它判断 CI 全过
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.event.after }}
           FORCED: ${{ github.event.forced }}
@@ -259,6 +260,20 @@ jobs:
             else
               state=failure; desc="不是纯 kit 修复版（或落后 main）：合并后推送检测会判失败，不自动合并，留给人审"
               echo "::warning::kit patch 预检没过：$desc"
+            fi
+            if [ "$state" = success ]; then
+              # 预检不看 CI，写 success 时 CI 可能还在跑或排队；GitHub 的组合状态只看已有的 context，Renovate 的细粒度令牌又看不到
+              # check runs，只看组合状态，就会在 CI 跑完前合并（通用测试中心 12-06 报）。所以 PR 头上还没有 ci/all-green 时，先替它
+              # 写一条 pending 占位，CI 的 all-green 任务跑完会覆盖。先写占位、再写预检 success，中间没有空档；查不到也照样占位
+              # （万一盖掉了已有的结果，Renovate 也只会卡在 pending）。下游 CI 不写 ci/all-green 的仓库就一直 pending，等于不自动合并；
+              # flow.py 不把这条 pending 当 CI，人审后照常能合
+              ag=$(ghr api "repos/$REPO/commits/$PR_HEAD/status?per_page=100" --jq "[.statuses[] | select(.context == \"$ALL_GREEN\") | .state] | first // empty") || ag="查不到"
+              if [ -z "$ag" ] || [ "$ag" = "查不到" ]; then
+                ghr api -X POST "repos/$REPO/statuses/$PR_HEAD" -f state=pending -f context="$ALL_GREEN" -f description="等 CI：kit patch 预检先占位，CI 跑完会覆盖" \
+                  -f target_url="${GITHUB_SERVER_URL:-https://github.com}/$REPO/actions/runs/${GITHUB_RUN_ID:-}" >/dev/null \
+                  || { echo "::error::写 $ALL_GREEN 占位失败"; exit 1; }
+                echo "PR 头上还没有 ${ALL_GREEN}，先写 pending 占位（${ag:-没有}）"
+              fi
             fi
             ghr api -X POST "repos/$REPO/statuses/$PR_HEAD" -f state="$state" -f context="kit patch 预检" -f description="$desc" >/dev/null \
               || { echo "::error::写提交状态失败"; exit 1; }
